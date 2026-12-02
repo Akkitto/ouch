@@ -103,6 +103,60 @@ impl FileVisibilityPolicy {
         builder.build()
     }
 
+    /// Returns whether `path` itself (or one of its ancestors) is ignored by
+    /// the configured ignore rules.
+    ///
+    /// `ignore::Walk` always yields its root, so walking an explicitly given
+    /// directory that is itself ignored would still compress all of its
+    /// contents. Walking from the filesystem root down to `path`, keeping only
+    /// the entries on that path, lets the ignore matchers prune an ignored
+    /// ancestor exactly like a walk started above it would.
+    ///
+    /// Errors are treated as "not ignored" so that the caller's own walk can
+    /// report them.
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        if !self.read_git_ignore && !self.read_ignore && !self.read_git_exclude {
+            return false;
+        }
+
+        let Ok(target) = fs::canonicalize(path) else {
+            return false;
+        };
+        let Some(root) = target.ancestors().last() else {
+            return false;
+        };
+        let depth = target.components().count().saturating_sub(root.components().count());
+
+        let read_git_ignore = self.read_git_ignore;
+        let gate = target.clone();
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .git_exclude(self.read_git_exclude)
+            .git_ignore(self.read_git_ignore)
+            .ignore(self.read_ignore)
+            // An explicit path is never excluded just for being hidden.
+            .hidden(false)
+            .follow_links(false)
+            .max_depth(Some(depth))
+            .filter_entry(move |entry| {
+                gate.starts_with(entry.path())
+                    && (!read_git_ignore
+                        || entry.path().file_name().is_some_and(|name| name != ".git"))
+            });
+
+        if read_git_ignore {
+            builder.require_git(false);
+        }
+
+        for entry in builder.build().flatten() {
+            if entry.path() == target.as_path() {
+                return false;
+            }
+        }
+
+        true
+    }
+
     // workaround for ignore::Walk failing if the first given path is a broken symlink
     // even if follow_symlinks is set to false
     //

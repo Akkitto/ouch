@@ -224,6 +224,14 @@ where
     }
 
     for explicit_path in input_filenames {
+        // `--gitignore` should also exclude an explicitly given directory that
+        // is itself ignored; `ignore::Walk` yields its root unconditionally.
+        // Symlinks keep their previous behaviour: only a real directory is
+        // walked recursively in the default mode.
+        if explicit_path.is_dir() && !explicit_path.is_symlink() && file_visibility_policy.is_ignored(explicit_path) {
+            continue;
+        }
+
         let previous_location = cd_into_same_dir_as(explicit_path)?;
         let _cwd_guard = crate::utils::CwdGuard::new(previous_location);
 

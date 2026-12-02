@@ -733,6 +733,34 @@ fn no_git_folder_after_decompression_with_gitignore_flag_active() {
     );
 }
 
+/// An explicitly given directory must be skipped when it is ignored by its own
+/// or a parent `.gitignore`, just like a directory found by walking a parent.
+#[test]
+fn gitignore_skips_explicitly_given_ignored_directories() {
+    let (_tempdir, root) = testdir().unwrap();
+    let project = root.join("project");
+
+    fs::create_dir_all(project.join("ignored")).unwrap();
+    fs::create_dir_all(project.join("parent/child")).unwrap();
+    fs::write(project.join(".gitignore"), b"ignored/\nparent/\n").unwrap();
+    fs::write(project.join("ignored/file.txt"), b"ignored").unwrap();
+    fs::write(project.join("parent/child/file.txt"), b"nested").unwrap();
+
+    for input in ["ignored", "parent/child"] {
+        let stem = input.replace('/', "-");
+        let archive = root.join(format!("{stem}.zip"));
+        ouch!("c", project.join(input), &archive, "--gitignore");
+
+        let output = root.join(format!("out-{stem}"));
+        ouch!("d", &archive, "-d", &output);
+
+        assert!(
+            fs::read_dir(&output).unwrap().next().is_none(),
+            "explicitly ignored directory `{input}` should not be compressed"
+        );
+    }
+}
+
 #[proptest(cases = 25)]
 fn enable_gitignore_flag_should_work_without_git(
     ext: DirectoryExtension,

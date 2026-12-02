@@ -172,6 +172,14 @@ where
     let output_handle = Handle::from_path(output_path);
 
     for filename in files {
+        // `--gitignore` should also exclude an explicitly given directory that
+        // is itself ignored; `ignore::Walk` yields its root unconditionally.
+        // Symlinks keep their previous behaviour: only a real directory is
+        // walked recursively in the default mode.
+        if filename.is_dir() && !filename.is_symlink() && file_visibility_policy.is_ignored(filename) {
+            continue;
+        }
+
         let previous_location = cd_into_same_dir_as(filename)?;
         let _cwd_guard = crate::utils::CwdGuard::new(previous_location);
 
