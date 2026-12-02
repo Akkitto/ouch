@@ -348,7 +348,11 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
         buf.starts_with(&[0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59])
     }
     fn is_zst(buf: &[u8]) -> bool {
+        // Standard frame magic, little-endian 0xFD2FB528 (RFC 8878 section 3.1.1).
         buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+            // A skippable frame (little-endian 0x184D2A50..=0x184D2A5F) is legal
+            // anywhere in a stream, including first, and decoders must skip it.
+            || (buf.len() >= 4 && (0x50..=0x5F).contains(&buf[0]) && buf[1..=3] == [0x2A, 0x4D, 0x18])
     }
     fn is_rar(buf: &[u8]) -> bool {
         // ref https://www.rarlab.com/technote.htm#rarsign
@@ -501,6 +505,35 @@ mod tests {
         let path = dir.path().join("a.gz");
         std::fs::write(&path, b"\x1f\x8b\x08\x00rest").unwrap();
         assert_eq!(try_infer_format(&path), Some(CompressionFormat::Gzip));
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_zstd_skippable_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        // Skippable frame magic 0x184D2A50, little-endian, with an empty payload,
+        // followed by a standard frame magic so this is a legal zstd stream.
+        let mut bytes = vec![0x50, 0x2A, 0x4D, 0x18, 0x00, 0x00, 0x00, 0x00];
+        bytes.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Zstd));
+
+        // The last skippable magic, 0x184D2A5F, must be recognized too.
+        std::fs::write(&path, [0x5F, 0x2A, 0x4D, 0x18, 0x00, 0x00, 0x00, 0x00]).unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Zstd));
+    }
+
+    #[test]
+    fn try_infer_format_rejects_zstd_skippable_lookalikes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        // Just outside the skippable range, and a truncated header.
+        std::fs::write(&path, [0x4F, 0x2A, 0x4D, 0x18]).unwrap();
+        assert_eq!(try_infer_format(&path), None);
+        std::fs::write(&path, [0x60, 0x2A, 0x4D, 0x18]).unwrap();
+        assert_eq!(try_infer_format(&path), None);
+        std::fs::write(&path, [0x50, 0x2A, 0x4D]).unwrap();
+        assert_eq!(try_infer_format(&path), None);
     }
 
     #[test]
