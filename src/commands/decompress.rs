@@ -18,10 +18,12 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, PathFmt, copy_limited_decompression, file_size,
+        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, PathFmt, append_ascii_suffix_to_os_str,
+        copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
         is_path_stdin, resolve_path_conflict, user_wants_to_continue,
     },
+    warning,
 };
 
 pub struct DecompressOptions<'a> {
@@ -50,9 +52,27 @@ pub enum PreparedTarget {
     Cancelled,
 }
 
+/// `--format` reuses the input filename. If that path is the input itself, writing it
+/// truncates the compressed bytes before they are read.
+fn filename_that_is_not_the_input(output_dir: &Path, name: &std::ffi::OsStr, input_path: &Path) -> OsString {
+    let candidate = output_dir.join(name);
+    if is_path_stdin(input_path) || !is_same_existing_file(&candidate, input_path) {
+        return name.to_os_string();
+    }
+    append_ascii_suffix_to_os_str(name, "-output")
+}
+
+fn is_same_existing_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (same_file::Handle::from_path(a), same_file::Handle::from_path(b)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
 /// Resolve conflicts and create the output directory before the sandbox starts.
 /// claimed_targets holds directories already taken by earlier inputs of this run.
 pub fn prepare_decompress_target(
+    input_path: &Path,
     formats: &[Extension],
     output_dir: &Path,
     output_file_path: &Path,
@@ -67,6 +87,9 @@ pub fn prepare_decompress_target(
     // For a single file in an explicit directory, resolve the conflict on the file, not the directory
     if !is_archive && (output_dir_was_explicit || here) {
         let name = output_file_path.file_name().unwrap_or_default().to_os_string();
+        // `--format` keeps the input's filename. Writing that path in place truncates
+        // the compressed file before it is read.
+        let name = filename_that_is_not_the_input(output_dir, &name, input_path);
         let file_target = output_dir.join(&name);
         let claimed = claimed_targets.contains(&file_target);
         let resolved = if !claimed && !file_target.fs_err_try_exists()? {
@@ -90,13 +113,20 @@ pub fn prepare_decompress_target(
 
     // --dir and --here unpack into output_dir as is
     // default mode makes a new directory named after the archive so report.txt.gz becomes report/report.txt
-    let target = if output_dir_was_explicit || here {
+    let mut target = if output_dir_was_explicit || here {
         output_dir.to_path_buf()
     } else if is_archive {
         output_file_path.to_path_buf()
     } else {
         output_file_path.with_extension("")
     };
+    // `--format` keeps the input filename. An archive, or a file with no extension
+    // left to strip, then has that file as its wrapper directory. Writing there
+    // either fails or deletes the compressed bytes.
+    if !is_path_stdin(input_path) && is_same_existing_file(&target, input_path) {
+        let renamed = append_ascii_suffix_to_os_str(target.file_name().unwrap_or_default(), "-output");
+        target = target.parent().unwrap_or(Path::new("")).join(renamed);
+    }
     let is_cwd = target == *INITIAL_CURRENT_DIR;
     // merging several inputs into the CWD is intentional so the claimed check skips it
     let claimed_by_earlier_input = !is_cwd && claimed_targets.contains(&target);
@@ -197,6 +227,17 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
+            if !input_is_stdin && is_same_existing_file(&final_output_path, options.input_file_path) {
+                return Err(
+                    crate::error::FinalError::with_title("Refusing to overwrite the input file")
+                        .detail(format!(
+                            "Decompression output {} is the same file as the input",
+                            PathFmt(&final_output_path)
+                        ))
+                        .hint("Choose a different directory with `--dir`, or rename the input.")
+                        .into(),
+                );
+            }
             let mut writer = fs::File::create(&final_output_path)?;
             io::copy(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
@@ -296,7 +337,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
     match decompression_summary {
         DecompressionSummary::Archive {
             files_unpacked,
-            output_path,
+            ref output_path,
         } => {
             // In default mode (no --dir, no --here), if the wrapper subdir we created
             // ended up containing exactly one entry whose name matches the wrapper itself
@@ -304,29 +345,41 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             // duplicate so the user sees `./archive/...` not `./archive/archive/...`.
             // Leave the nested layout if the rename fails.
             if !options.output_dir_was_explicit && !options.here {
-                let _ = deduplicate_basename_wrapper(&output_path);
+                let _ = deduplicate_basename_wrapper(output_path);
             }
-            info_accessible!("Successfully decompressed archive to {}", PathFmt(&output_path));
+            info_accessible!("Successfully decompressed archive to {}", PathFmt(output_path));
             info_accessible!("Files unpacked: {files_unpacked}");
         }
-        DecompressionSummary::NonArchive { output_path } => {
+        DecompressionSummary::NonArchive { ref output_path } => {
             if input_is_stdin {
-                info_accessible!("STDIN decompressed to {}", PathFmt(&output_path));
+                info_accessible!("STDIN decompressed to {}", PathFmt(output_path));
             } else {
                 info_accessible!(
                     "File {} decompressed to {}",
                     PathFmt(options.input_file_path),
-                    PathFmt(&output_path),
+                    PathFmt(output_path),
                 );
                 info_accessible!("Input file size: {}", BytesFmt(file_size(options.input_file_path)?));
             }
-            info_accessible!("Output file size: {}", BytesFmt(file_size(&output_path)?));
+            info_accessible!("Output file size: {}", BytesFmt(file_size(output_path)?));
         }
     }
 
     if !input_is_stdin && options.remove {
-        fs::remove_file(options.input_file_path)?;
-        info!("Removed input file {}", PathFmt(options.input_file_path));
+        let output_path = match &decompression_summary {
+            DecompressionSummary::Archive { output_path, .. } => output_path.as_path(),
+            DecompressionSummary::NonArchive { output_path } => output_path.as_path(),
+        };
+        // Removing the input is only safe when it is not the file we just wrote.
+        if is_same_existing_file(options.input_file_path, output_path) {
+            warning!(
+                "Not removing {} because it is the decompression output",
+                PathFmt(options.input_file_path)
+            );
+        } else {
+            fs::remove_file(options.input_file_path)?;
+            info!("Removed input file {}", PathFmt(options.input_file_path));
+        }
     }
 
     Ok(())

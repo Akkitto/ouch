@@ -2245,3 +2245,145 @@ fn merging_a_rar_asks_before_replacing_each_file() {
         .success();
     assert_eq!("Testing 123\n", fs::read_to_string(out.join("testfile.txt")).unwrap());
 }
+
+/// `--format` names the output after the input. In-place extraction must not
+/// truncate that input, and `--remove` must not delete the only remaining copy.
+#[test]
+fn format_flag_inplace_does_not_destroy_the_input() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let payload = "payload-must-survive";
+    fs::write(dir.join("src.txt"), payload).unwrap();
+    crate::utils::cargo_bin()
+        .args(["compress", "src.txt", "src.lz4", "--yes"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    let compressed = fs::read(dir.join("src.lz4")).unwrap();
+    fs::write(dir.join("kernel.compressed"), &compressed).unwrap();
+    fs::remove_file(dir.join("src.txt")).unwrap();
+    fs::remove_file(dir.join("src.lz4")).unwrap();
+
+    crate::utils::cargo_bin()
+        .args(["decompress", "--here", "--yes", "kernel.compressed", "--format", "lz4"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    assert_eq!(
+        compressed,
+        fs::read(dir.join("kernel.compressed")).unwrap(),
+        "in-place --format decompression truncated the input"
+    );
+    assert_eq!(
+        payload,
+        fs::read_to_string(dir.join("kernel.compressed-output")).unwrap(),
+        "decompressed payload should be written beside the input, not over it"
+    );
+}
+
+/// `--remove` may delete the input only after the payload is in a different file.
+#[test]
+fn format_flag_remove_deletes_input_only_after_a_separate_output() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let payload = "payload-must-survive";
+    fs::write(dir.join("src.txt"), payload).unwrap();
+    crate::utils::cargo_bin()
+        .args(["compress", "src.txt", "src.lz4", "--yes"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    fs::copy(dir.join("src.lz4"), dir.join("kernel.compressed")).unwrap();
+    fs::remove_file(dir.join("src.txt")).unwrap();
+    fs::remove_file(dir.join("src.lz4")).unwrap();
+
+    crate::utils::cargo_bin()
+        .args([
+            "decompress",
+            "--here",
+            "--yes",
+            "--remove",
+            "kernel.compressed",
+            "--format",
+            "lz4",
+        ])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    assert!(
+        !dir.join("kernel.compressed").exists(),
+        "input should be removed after a separate output exists"
+    );
+    assert_eq!(
+        payload,
+        fs::read_to_string(dir.join("kernel.compressed-output")).unwrap()
+    );
+}
+
+/// An extensionless `--format` input has no extension to strip, so default mode
+/// must not use the input file as the wrapper directory.
+#[test]
+fn format_flag_extensionless_default_does_not_use_input_as_directory() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let payload = "payload-must-survive";
+    fs::write(dir.join("src.txt"), payload).unwrap();
+    crate::utils::cargo_bin()
+        .args(["compress", "src.txt", "src.lz4", "--yes"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    let compressed = fs::read(dir.join("src.lz4")).unwrap();
+    fs::write(dir.join("kernel"), &compressed).unwrap();
+    fs::remove_file(dir.join("src.txt")).unwrap();
+    fs::remove_file(dir.join("src.lz4")).unwrap();
+
+    crate::utils::cargo_bin()
+        .args(["decompress", "--yes", "kernel", "--format", "lz4"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    assert_eq!(
+        compressed,
+        fs::read(dir.join("kernel")).unwrap(),
+        "input file was replaced or truncated"
+    );
+    assert_eq!(
+        payload,
+        fs::read_to_string(dir.join("kernel-output").join("kernel")).unwrap()
+    );
+}
+
+/// `--format` keeps the archive filename, so default mode must not unpack into that file.
+#[test]
+fn format_flag_archive_default_does_not_use_input_as_directory() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("payload")).unwrap();
+    fs::write(dir.join("payload").join("note.txt"), "inside").unwrap();
+    crate::utils::cargo_bin()
+        .args(["compress", "payload", "foo.zip", "--yes"])
+        .current_dir(dir)
+        .assert()
+        .success();
+    fs::remove_dir_all(dir.join("payload")).unwrap();
+    let archive = fs::read(dir.join("foo.zip")).unwrap();
+
+    crate::utils::cargo_bin()
+        .args(["decompress", "--yes", "foo.zip", "--format", "zip"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    assert_eq!(
+        archive,
+        fs::read(dir.join("foo.zip")).unwrap(),
+        "archive input was replaced or truncated"
+    );
+    assert_eq!(
+        "inside",
+        fs::read_to_string(dir.join("foo.zip-output").join("payload").join("note.txt")).unwrap()
+    );
+}
