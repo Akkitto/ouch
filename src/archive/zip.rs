@@ -52,7 +52,11 @@ where
         let relpath = match file.enclosed_name() {
             Some(path) => path.to_owned(),
             None => {
-                warning!("skipping entry {} with unsafe name: {}", idx, file.name());
+                let name = file
+                    .name()
+                    .map(|name| name.into_owned())
+                    .unwrap_or_else(|_| "invalid UTF-8".to_owned());
+                warning!("skipping entry {} with unsafe name: {}", idx, name);
                 continue;
             }
         };
@@ -63,7 +67,11 @@ where
 
         display_zip_comment_if_exists(&file);
 
-        match file.name().ends_with('/') {
+        let is_dir = match file.name() {
+            Ok(name) => name.ends_with('/'),
+            Err(_) => file.is_dir(),
+        };
+        match is_dir {
             _is_dir @ true => {
                 info!("Directory {} created", PathFmt(&file_path));
 
@@ -74,7 +82,7 @@ where
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
                     let mut target_bytes = Vec::new();
                     file.read_to_end(&mut target_bytes)?;
-                    let target = symlink_target_from_bytes(&target_bytes);
+                    let target = path_from_zip_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
                     #[cfg(unix)]
@@ -106,7 +114,7 @@ where
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
                     let mut target_bytes = Vec::new();
                     file.read_to_end(&mut target_bytes)?;
-                    let target = symlink_target_from_bytes(&target_bytes);
+                    let target = path_from_zip_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
                     info!("linking {} -> \"{}\"", PathFmt(file_path), target.display());
@@ -166,7 +174,12 @@ where
             Err(e) => return Err(e.into()),
         };
 
-        let path = file.enclosed_name().unwrap_or_else(|| file.mangled_name()).to_owned();
+        let path = file
+            .enclosed_name()
+            .or_else(|| file.mangled_name().ok())
+            // A name that is not decodable has no safe path; fall back to its raw bytes.
+            .unwrap_or_else(|| path_from_zip_bytes(file.name_raw()))
+            .to_owned();
         let size = Some(file.size());
 
         let file_type = if file.is_dir() {
@@ -314,8 +327,8 @@ where
     Ok(bytes)
 }
 
-/// Decode a zip symlink target's raw bytes into a path (lossless on Unix, lossy elsewhere).
-fn symlink_target_from_bytes(bytes: &[u8]) -> PathBuf {
+/// Decode a zip entry's raw bytes into a path (lossless on Unix, lossy elsewhere).
+fn path_from_zip_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -340,7 +353,9 @@ fn display_zip_comment_if_exists<R: Read>(file: &ZipFile<'_, R>) {
         // the future, maybe asking the user if he wants to display the comment
         // (informing him of its size) would be sensible for both normal and
         // accessibility mode..
-        info_accessible!("Found comment in {}: {}", file.name(), comment);
+        if let Ok(name) = file.name() {
+            info_accessible!("Found comment in {}: {}", name, comment);
+        }
     }
 }
 
